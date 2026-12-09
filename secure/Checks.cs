@@ -203,5 +203,93 @@ static class Checks {
         var mismatch=await check.PostAsJsonAsync("/oauth/register",new{redirect_uris=new[]{dest+"2"}});
         Check(!mismatch.IsSuccessStatusCode,"other Google project denied by pin");
         await pinned.StopAsync();
+        await WindowChecks(Check, issuer, dest);
+    }
+
+    static async Task WindowChecks(Action<bool,string> Check, string issuer, string dest) {
+        Check(RegistrationState.Normalize(" \t\r\n01234567\r\n ") == "01234567", "window trims ASCII whitespace and keeps leading zero");
+        foreach (var bad in new[] { "１２３４５６７８", "1234567", "123456789", "1234a678", "1234 678", "1234\n5678", "\u00a012345678" })
+            Check(RegistrationState.Normalize(bad) == null, "window rejects invalid PIN " + System.Text.Json.JsonSerializer.Serialize(bad));
+
+        var clock = new TestClock();
+        var auth = new Auth(issuer, (_, _) => throw new Exception("unexpected approval"), clock);
+        var builder = WebApplication.CreateBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        await using var app = builder.Build();
+        auth.Map(app);
+        await app.StartAsync();
+        using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false }) {
+            BaseAddress = new Uri(app.Urls.Single())
+        };
+        var state = new RegistrationState();
+        Check(state.CanOpen(0) && state.Queue("R", 0) && !state.CanOpen(0) && state.Take(0) == "R" &&
+            state.Take(0) == null && state.Waiting, "open is sent once and waits for confirmation");
+        string opened = auth.Control("R");
+        Check(RegistrationState.Classify(opened) == ControlReply.Opened, "classify real open reply");
+        state.Confirm(opened, 500);
+        Check(!state.Waiting && state.IsOpen(120_499) && !state.CanOpen(120_499) &&
+            !state.IsOpen(120_500) && state.CanOpen(120_500), "open expires 120 seconds after reply");
+        var expiring = new RegistrationState();
+        expiring.Confirm(opened, 500);
+        Check(expiring.Queue("01234567", 120_499) && expiring.Take(120_500) == null && expiring.CanOpen(120_500),
+            "PIN expiring before next ping is never sent");
+
+        var reg = await http.PostAsJsonAsync("/oauth/register", new { redirect_uris = new[] { dest } });
+        string client = (await reg.Content.ReadFromJsonAsync<JsonObject>())!["client_id"]!.GetValue<string>();
+        string url = QueryHelpers.AddQueryString("/oauth/authorize", new Dictionary<string,string?> {
+            ["client_id"] = client, ["response_type"] = "code", ["redirect_uri"] = dest, ["state"] = "x",
+            ["resource"] = issuer + "/mcp", ["code_challenge"] = new string('a', 43), ["code_challenge_method"] = "S256"
+        });
+        string html = await http.GetStringAsync(url);
+        string pin = Regex.Match(html, @"<strong>([0-9]{8})</strong>").Groups[1].Value;
+        string ticket = Regex.Match(html, "name=\"ticket\" value=\"([^\"]+)\"").Groups[1].Value;
+        string matched = auth.Control(pin);
+        Check(RegistrationState.Classify(matched) == ControlReply.Matched, "classify real browser PIN match");
+        state.Confirm(matched, 2000);
+        Check(!state.IsOpen(2000) && !state.CanOpen(101_999) && state.CanOpen(102_000),
+            "match prevents reopening for 100 seconds after reply");
+        var finish = await http.PostAsync("/oauth/authorize", new FormUrlEncodedContent(new Dictionary<string,string> { ["ticket"] = ticket }));
+        Check(finish.StatusCode == HttpStatusCode.Found, "window test completes browser authorization");
+        string reopened = auth.Control("R");
+        Check(RegistrationState.Classify(reopened) == ControlReply.Reopened, "classify real reauthorization reply");
+        state.Confirm(reopened, 103_000);
+        string failed = auth.Control("00000000");
+        Check(RegistrationState.Classify(failed) == ControlReply.Failed, "classify real mismatch reply");
+        state.Confirm(failed, 104_000);
+        state.Confirm(auth.Control("00000000"), 105_000);
+        Check(!state.CanOpen(105_000) && state.IsOpen(105_000), "two mismatches keep the window open");
+        state.Confirm(auth.Control("00000000"), 106_000);
+        Check(state.CanOpen(106_000) && !state.IsOpen(106_000), "third mismatch closes the window");
+        state.Confirm(auth.Control("R"), 107_000);
+        state.Confirm(auth.Control("00000000"), 108_000);
+        Check(!state.CanOpen(108_000), "new registration resets mismatch count");
+        string closed = auth.Control("X");
+        Check(RegistrationState.Classify(closed) == ControlReply.Closed, "classify real close reply");
+        state.Confirm(closed, 109_000);
+        Check(state.CanOpen(109_000) && !state.Queue("12345678", 109_000), "close enables reopening and disables matching");
+        await app.StopAsync();
+
+        var samples = Enumerable.Range(0, 100).Select(_ => new ApprovalChoices()).ToArray();
+        Check(samples.All(c => c.Numbers.Count == 3 && c.Numbers.Distinct().Count() == 3 &&
+            c.Numbers.All(n => n is >= 10 and <= 99) && c.Numbers.Count(n => n == c.Correct) == 1),
+            "three distinct two-digit choices include the answer exactly once");
+        var choice = samples[0];
+        Check(!choice.Accepts(choice.Correct, 999) && choice.Accepts(choice.Correct, 1000), "approval unlocks after one second");
+        Check(!choice.Accepts(null, 2000) && choice.Numbers.Where(n => n != choice.Correct).All(n => !choice.Accepts(n, 2000)),
+            "deny and wrong choices reject");
+        Check(choice.Accepts(choice.Correct, 29_999) && !choice.Accepts(choice.Correct, 30_000), "approval expires at 30 seconds");
+        Check(Shutdown.IsStopTarget(2, 1, 3, 1) && !Shutdown.IsStopTarget(2, 1, 2, 1) &&
+            !Shutdown.IsStopTarget(2, 1, 3, 2) && !Shutdown.IsStopTarget(2, 0, 3, 0), "stop selects only other interactive session peers");
+        var childInfo = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "sort.exe")) {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true
+        };
+        using var child = System.Diagnostics.Process.Start(childInfo)!;
+        try {
+            using var outer = new ProcessGroup(child);
+            using (var inner = new ProcessGroup(child)) { Check(!child.HasExited, "child is alive in nested session job"); }
+            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            Check(child.HasExited, "closing session job terminates the child");
+        } finally { if (!child.HasExited) child.Kill(); }
     }
 }

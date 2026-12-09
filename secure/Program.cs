@@ -12,13 +12,10 @@ using Microsoft.Extensions.Hosting.WindowsServices;
 
 if (args is ["verify-local"]) { await Local.Verify();return; }
 if (args is ["test"]) { await Checks.Run(); return; }
-if (args is ["bridge" or "publish", var mode] && mode is "probe" or "read" or "write") {
-    if (Elevated() || Console.IsInputRedirected || Console.IsOutputRedirected)
-        throw new InvalidOperationException("Use a non-elevated interactive console.");
-    await Local.Run(mode,args[0]=="publish"); return;
-}
+if (args is ["gui"]) { BridgeWindow.Run(false); return; }
+if (args is ["stop"]) { BridgeWindow.Run(true); return; }
 if (!WindowsServiceHelpers.IsWindowsService() || args.Length != 0)
-    throw new InvalidOperationException("Start the installed service or use bridge probe.");
+    throw new InvalidOperationException("導入済みサービスまたはデスクトップの「Gemini 接続」から起動してください。");
 var config = JsonNode.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "service.json")))!;
 var host = config["host"]!.GetValue<string>();
 if (!System.Text.RegularExpressions.Regex.IsMatch(host, @"\A[a-z0-9-]+\.[a-z0-9-]+\.ts\.net\z")) throw new InvalidDataException();

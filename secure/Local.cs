@@ -5,7 +5,6 @@ using System.Security.Principal;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 
 static class Local {
     static readonly JsonSerializerOptions Display=new(){
@@ -30,83 +29,76 @@ static class Local {
         if(!(await h.GetAsync("/.well-known/oauth-authorization-server",ct)).IsSuccessStatusCode)throw new IOException("discovery");
         Console.WriteLine("PASS service SID, IPC, Host, unauthenticated MCP, metadata");
     }
-    public static async Task Run(string mode,bool publish){
-        using var job=new ProcessGroup();
-        using var limit=new CancellationTokenSource(TimeSpan.FromMinutes(60));
-        var ct=limit.Token;
-        await Guard.Check(publish,mode,ct);
-        using var p=new NamedPipeClientStream(".",Wire.Name,PipeAccessRights.Read|PipeAccessRights.WriteData|PipeAccessRights.Synchronize,
-            PipeOptions.Asynchronous,TokenImpersonationLevel.Identification,HandleInheritability.None);
-        await p.ConnectAsync(15000,ct);
-        if(!Wire.ServiceSid().Equals(p.GetAccessControl().GetOwner(typeof(SecurityIdentifier))))throw new UnauthorizedAccessException();
-        await Wire.Send(p,new JsonObject {["op"]="hello",["mode"]=mode},ct);
-        if((await Wire.Read(p,ct))["op"]?.ToString()!="ready") throw new IOException();
-        Console.WriteLine($"接続待機中（{mode}）。終了は Ctrl+C。承認番号は自分が開いた画面で確認してください。");
-        Console.WriteLine("GDC_READY");
-        using var funnel=publish?Process.Start(new ProcessStartInfo(Guard.Tailscale){
-            UseShellExecute=false,Arguments="funnel --https=443 http://127.0.0.1:8020"
-        }):null;
-        if(funnel!=null) {
-            funnel.EnableRaisingEvents=true;
-            funnel.Exited+=(_,_)=>limit.Cancel();
-            if(funnel.HasExited)return;
-        }
-        Console.WriteLine("R で登録受付を開始、X で終了。自分のブラウザの8桁を入力してEnter。");
-        string digits="";
-        var observer=Guard.Watch(p,limit,funnel);
-        try { while(!ct.IsCancellationRequested){
-            using var idle=CancellationTokenSource.CreateLinkedTokenSource(ct);
-            idle.CancelAfter(TimeSpan.FromSeconds(15));
-            var q=await Wire.Read(p,idle.Token);
-            var result=new JsonObject();
-            switch(q["op"]?.GetValue<string>()){
-                case "ping":
-                    if(q["status"]?.GetValue<string>() is {Length:>0} s) Console.WriteLine(JsonSerializer.Serialize(s,Display));
-                    if(q["confirmation"]?.GetValue<string>() is {Length:>0} message)Console.WriteLine(message);
-                    while(Console.KeyAvailable){
-                        var key=Console.ReadKey(true);
-                        if(key.Key is ConsoleKey.R or ConsoleKey.X){
-                            digits="";result["control"]=key.Key.ToString();break;
-                        }
-                        if(key.Key==ConsoleKey.Enter){
-                            if(digits.Length==8)result["control"]=digits;
-                            digits="";Console.WriteLine();break;
-                        }
-                        if(key.Key==ConsoleKey.Escape){digits="";Console.WriteLine();break;}
-                        if(char.IsAsciiDigit(key.KeyChar)&&digits.Length<8){digits+=key.KeyChar;Console.Write('*');}
-                    }
-                    break;
-                case "approve":
-                    if(mode=="probe")break;
-                    var candidate=q["data"]!.AsObject();
-                    var action=q["action"]!.GetValue<string>();
-                    if(Desktop.Validate(mode,action,candidate)==null)break;
-                    var nonce=RandomNumberGenerator.GetInt32(100000,1000000).ToString();
-                    Console.WriteLine("要求 "+JsonSerializer.Serialize(q["id"])+" / "+action+" "+candidate.ToJsonString(Display));
-                    Console.WriteLine("許可は "+nonce+" を入力。拒否は Enter。");
-                    digits="";
-                    if(await Answer(ct)==nonce)result["approved"]=q["id"]!.DeepClone();
-                    break;
-                default: throw new IOException();
-            }
-            await Wire.Send(p,result,ct);
-        }} finally { await limit.CancelAsync(); await observer; }
-    }
-    static async Task<string> Answer(CancellationToken ct){
-        while(Console.KeyAvailable)Console.ReadKey(true);
-        long end=Environment.TickCount64+30000;
-        string answer="";
-        while(Environment.TickCount64<end){
-            await Task.Delay(60,ct);
-            if(!Console.KeyAvailable)continue;
-            var key=Console.ReadKey(true);
-            if(key.Key==ConsoleKey.Enter){Console.WriteLine();return answer;}
-            if(char.IsAsciiDigit(key.KeyChar)&&answer.Length<8){answer+=key.KeyChar;Console.Write('*');}
-            if(key.Key==ConsoleKey.Escape)return "";
-        }
-        return "";
-    }
+    // The GUI is itself a member. Keeping the job handle for its process lifetime also
+    // puts every foreground Funnel in the job from the moment Windows creates it.
+    static readonly Lazy<ProcessGroup> FunnelJob = new(() => new ProcessGroup());
 
+    public static async Task Run(BridgeWindow window, string mode, bool publish, CancellationTokenSource limit) {
+        var ct = limit.Token;
+        using var pipe = new NamedPipeClientStream(".", Wire.Name,
+            PipeAccessRights.Read | PipeAccessRights.WriteData | PipeAccessRights.Synchronize,
+            PipeOptions.Asynchronous, TokenImpersonationLevel.Identification, HandleInheritability.None);
+        using var closePipe = ct.Register(pipe.Dispose);
+        using (var handshake = CancellationTokenSource.CreateLinkedTokenSource(ct)) {
+            handshake.CancelAfter(TimeSpan.FromSeconds(15));
+            await pipe.ConnectAsync(15000, handshake.Token);
+            if (!Wire.ServiceSid().Equals(pipe.GetAccessControl().GetOwner(typeof(SecurityIdentifier))))
+                throw new UnauthorizedAccessException("パイプの所有者がサービスと一致しません。");
+            await Wire.Send(pipe, new JsonObject { ["op"] = "hello", ["mode"] = mode }, handshake.Token);
+            if ((await Wire.Read(pipe, handshake.Token))["op"]?.ToString() != "ready")
+                throw new IOException("サービスから接続確認が届きませんでした。");
+        }
+
+        using var funnel = publish ? new Process { StartInfo = new ProcessStartInfo(Guard.Tailscale,
+            "funnel --https=443 http://127.0.0.1:8020") {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true
+        } } : null;
+        if (funnel != null) {
+            if (mode != "probe") throw new UnauthorizedAccessException("公開できるのは probe だけです。");
+            _ = FunnelJob.Value;
+            var routes = await Guard.Routes(ct);
+            if (!routes.Passed) throw new IOException(routes.Reason);
+            ct.ThrowIfCancellationRequested();
+            funnel.OutputDataReceived += (_, e) => { if (e.Data != null) window.PostLog(e.Data); };
+            funnel.ErrorDataReceived += (_, e) => { if (e.Data != null) window.PostLog(e.Data); };
+            if (!funnel.Start()) throw new IOException("Funnel を起動できません。");
+        }
+        var observer = Guard.Watch(pipe, limit, funnel);
+        try {
+            funnel?.BeginOutputReadLine();
+            funnel?.BeginErrorReadLine();
+            await window.InvokeAsync(window.Connected, ct);
+            while (!ct.IsCancellationRequested) {
+                using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                idle.CancelAfter(TimeSpan.FromSeconds(15));
+                var request = await Wire.Read(pipe, idle.Token);
+                var reply = new JsonObject();
+                switch (request["op"]?.GetValue<string>()) {
+                    case "ping":
+                        var status = request["status"]?.GetValue<string>();
+                        var confirmation = request["confirmation"]?.GetValue<string>();
+                        var control = await window.InvokeAsync(() => window.Ping(
+                            string.IsNullOrEmpty(status) ? null : JsonSerializer.Serialize(status, Display), confirmation), ct);
+                        if (control != null) reply["control"] = control;
+                        break;
+                    case "approve":
+                        if (mode != "probe" && request["id"] is JsonValue id &&
+                            request["action"]?.GetValue<string>() is string action && request["data"] is JsonObject data &&
+                            Desktop.Validate(mode, action, data) != null &&
+                            await window.InvokeAsync<bool>(token => window.Approve(id.ToJsonString(Display), action,
+                                data.ToJsonString(Display), data["file"]?.GetValue<string>() ?? action, token), ct))
+                            reply["approved"] = id.DeepClone();
+                        break;
+                    default: throw new InvalidDataException("サービスから不明な要求を受け取りました。");
+                }
+                ct.ThrowIfCancellationRequested();
+                await Wire.Send(pipe, reply, ct);
+            }
+        } finally {
+            await limit.CancelAsync();
+            await observer;
+        }
+    }
 }
 
 sealed class ProcessGroup:IDisposable {
@@ -115,11 +107,14 @@ sealed class ProcessGroup:IDisposable {
     [DllImport("kernel32.dll")]static extern bool AssignProcessToJobObject(IntPtr h,IntPtr p);
     [DllImport("kernel32.dll")]static extern bool CloseHandle(IntPtr h);
     readonly IntPtr handle=CreateJobObjectW(0,0);
-    public ProcessGroup(){
+    public ProcessGroup(Process? member = null){
+        using var current = member == null ? Process.GetCurrentProcess() : null;
         if(!Environment.Is64BitProcess)throw new PlatformNotSupportedException();
         var info=new byte[144];BitConverter.GetBytes(0x2000).CopyTo(info,16);
-        if(handle==0||!SetInformationJobObject(handle,9,info,info.Length)||!AssignProcessToJobObject(handle,Process.GetCurrentProcess().Handle))
-            throw new InvalidOperationException("Job isolation unavailable");
+        if(handle==0||!SetInformationJobObject(handle,9,info,info.Length)||!AssignProcessToJobObject(handle,(member ?? current!).Handle)) {
+            if (handle != 0) CloseHandle(handle);
+            throw new InvalidOperationException("Funnel を終了ジョブで保護できません。");
+        }
     }
     public void Dispose()=>CloseHandle(handle);
 }
