@@ -16,9 +16,11 @@ static class Guard {
     public static async Task Check(bool publish,string mode,CancellationToken ct){
         using var limit=CancellationTokenSource.CreateLinkedTokenSource(ct);limit.CancelAfter(10000);
         var cfg=JsonNode.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory,"service.json")))!;
-        if(mode!="probe" && cfg["runtime"]?.ToString()!="enabled") throw new UnauthorizedAccessException("Probe only");
+        if(mode!="probe" && (cfg["redirect"]==null || !Wire.Allowed(mode,cfg["maxMode"]?.ToString()??"probe")))
+            throw new UnauthorizedAccessException("Mode not enabled by administrator");
         if((await Get("serve status --json",limit.Token)).Count!=0) throw new IOException("Existing Serve or Funnel routes");
         if(!publish)return;
+        if(mode!="probe")throw new UnauthorizedAccessException("Only probe may be published.");
         var status=await Get("status --json",limit.Token);
         var self=status["Self"]!;
         if(status["BackendState"]?.ToString()!="Running"||self["DNSName"]!.ToString().TrimEnd('.')!=cfg["host"]!.ToString()

@@ -4,11 +4,15 @@ using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 
 static class Local {
+    static readonly JsonSerializerOptions Display=new(){
+        Encoder=System.Text.Encodings.Web.JavaScriptEncoder.Create(System.Text.Unicode.UnicodeRanges.BasicLatin,
+            System.Text.Unicode.UnicodeRanges.Hiragana,System.Text.Unicode.UnicodeRanges.Katakana,
+            System.Text.Unicode.UnicodeRanges.CjkUnifiedIdeographs,System.Text.Unicode.UnicodeRanges.CjkSymbolsandPunctuation)
+    };
     public static async Task Verify(){
         using var limit=new CancellationTokenSource(20000);
         var ct=limit.Token;
@@ -47,6 +51,8 @@ static class Local {
             funnel.Exited+=(_,_)=>limit.Cancel();
             if(funnel.HasExited)return;
         }
+        Console.WriteLine("R で登録受付を開始、X で終了。自分のブラウザの8桁を入力してEnter。");
+        string digits="";
         var observer=Guard.Watch(p,limit,funnel);
         try { while(!ct.IsCancellationRequested){
             using var idle=CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -55,15 +61,32 @@ static class Local {
             var result=new JsonObject();
             switch(q["op"]?.GetValue<string>()){
                 case "ping":
-                    if(q["status"]?.GetValue<string>() is {Length:>0} s) Console.WriteLine(JsonSerializer.Serialize(s));
+                    if(q["status"]?.GetValue<string>() is {Length:>0} s) Console.WriteLine(JsonSerializer.Serialize(s,Display));
+                    if(q["confirmation"]?.GetValue<string>() is {Length:>0} message)Console.WriteLine(message);
+                    while(Console.KeyAvailable){
+                        var key=Console.ReadKey(true);
+                        if(key.Key is ConsoleKey.R or ConsoleKey.X){
+                            digits="";result["control"]=key.Key.ToString();break;
+                        }
+                        if(key.Key==ConsoleKey.Enter){
+                            if(digits.Length==8)result["control"]=digits;
+                            digits="";Console.WriteLine();break;
+                        }
+                        if(key.Key==ConsoleKey.Escape){digits="";Console.WriteLine();break;}
+                        if(char.IsAsciiDigit(key.KeyChar)&&digits.Length<8){digits+=key.KeyChar;Console.Write('*');}
+                    }
                     break;
-                case "pair":
-                    var uri=q["redirect"]!.GetValue<string>();
-                    if(!Auth.RedirectOk(uri))break;
-                    Console.WriteLine("接続要求 "+JsonSerializer.Serialize(uri)+" / "+JsonSerializer.Serialize(q["client"]));
-                    Console.WriteLine("自分で開始した場合のみブラウザに表示された8桁を入力（拒否はEnter）");
-                    result["pin"]=await Answer(ct); break;
-                case "rpc": result=await Rpc(mode,q["request"]!.AsObject(),ct);break;
+                case "approve":
+                    if(mode=="probe")break;
+                    var candidate=q["data"]!.AsObject();
+                    var action=q["action"]!.GetValue<string>();
+                    if(Desktop.Validate(mode,action,candidate)==null)break;
+                    var nonce=RandomNumberGenerator.GetInt32(100000,1000000).ToString();
+                    Console.WriteLine("要求 "+JsonSerializer.Serialize(q["id"])+" / "+action+" "+candidate.ToJsonString(Display));
+                    Console.WriteLine("許可は "+nonce+" を入力。拒否は Enter。");
+                    digits="";
+                    if(await Answer(ct)==nonce)result["approved"]=q["id"]!.DeepClone();
+                    break;
                 default: throw new IOException();
             }
             await Wire.Send(p,result,ct);
@@ -71,7 +94,7 @@ static class Local {
     }
     static async Task<string> Answer(CancellationToken ct){
         while(Console.KeyAvailable)Console.ReadKey(true);
-        long end=Environment.TickCount64+45000;
+        long end=Environment.TickCount64+30000;
         string answer="";
         while(Environment.TickCount64<end){
             await Task.Delay(60,ct);
@@ -83,66 +106,7 @@ static class Local {
         }
         return "";
     }
-    static JsonObject Tool(string name,string description,params string[] names){
-        var props=new JsonObject();var required=new JsonArray();
-        foreach(var n in names){props[n]=new JsonObject{["type"]="string"};required.Add(n);}
-        return new JsonObject {["name"]=name,["description"]=description,["inputSchema"]=new JsonObject{
-            ["type"]="object",["properties"]=props,["required"]=required,["additionalProperties"]=false}};
-    }
-    public static async Task<JsonObject> Rpc(string mode,JsonObject m,CancellationToken ct){
-        JsonObject reply=new(){["jsonrpc"]="2.0",["id"]=m["id"]?.DeepClone()};
-        JsonObject Deny(){reply["error"]=new JsonObject{["code"]=-32602,["message"]="Rejected locally"};return reply;}
-        var tools=new JsonArray(Tool("connection_check","Returns a fixed test string."));
-        if(mode is "read" or "write" or "terminal")tools.Add(Tool("read_file","Read a text file in the dedicated folder with local approval.","file"));
-        if(mode is "write" or "terminal")tools.Add(Tool("write_file","Create a new text file in the dedicated folder with local approval.","file","content"));
-        if(mode=="terminal")tools.Add(Tool("start_process","Run an explicitly approved PowerShell command.","command"));
-        try {
-            switch(m["method"]?.GetValue<string>()){
-                case "initialize":
-                    string v=m["params"]?["protocolVersion"]?.ToString()??"";
-                    reply["result"]=new JsonObject {["protocolVersion"]=v is "2025-11-25" or "2025-06-18" or "2025-03-26"?v:"2025-06-18",
-                        ["capabilities"]=new JsonObject{["tools"]=new JsonObject()},["serverInfo"]=new JsonObject{["name"]="GdcSecure",["version"]="1.0.0"}};
-                    break;
-                case "ping":reply["result"]=new JsonObject();break;
-                case "tools/list":reply["result"]=new JsonObject{["tools"]=tools};break;
-                case "tools/call":
-                    var par=m["params"]!.AsObject();var name=par["name"]!.GetValue<string>();
-                    if(!tools.Any(t=>t!["name"]!.GetValue<string>()==name))return Deny();
-                    var args=par["arguments"]?.AsObject()??new JsonObject();
-                    if(name=="connection_check"){
-                        reply["result"]=new JsonObject{["content"]=new JsonArray(new JsonObject{["type"]="text",["text"]="GDC_PROBE_OK"})};break;
-                    }
-                    var data=Validate(name,args);
-                    if(data==null)return Deny();
-                    string n=RandomNumberGenerator.GetInt32(100000,1000000).ToString();
-                    Console.WriteLine("実行候補 "+name+" "+data.ToJsonString());
-                    Console.WriteLine("実行を許可する場合のみ "+n+" を入力。拒否はEnter。");
-                    if(await Answer(ct)!=n)return Deny();
-                    ct.ThrowIfCancellationRequested();
-                    if(!JsonNode.DeepEquals(Validate(name,args),data))return Deny();
-                    reply["result"]=await Desktop.Call(name,data,ct);break;
-                default:return Deny();
-            }
-            return reply;
-        } catch(Exception e) when(e is not OperationCanceledException){return Deny();}
-    }
-    internal static string Root=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"GdcSecure","work");
-    internal static JsonObject? Validate(string name,JsonObject args){
-        if(name=="start_process"){
-            string command=args["command"]!.GetValue<string>();
-            if(args.Count!=1||command.Length is <1 or >1024||command.Any(c=>c<' '||c>'~'))return null;
-            return new(){["command"]=command,["shell"]="powershell.exe",["timeout_ms"]=8000};
-        }
-        string file=args["file"]!.GetValue<string>();
-        if(!Regex.IsMatch(file,@"\A[a-zA-Z0-9_-]{1,64}\.(txt|md)\z")||Regex.IsMatch(file,@"^(CON|PRN|AUX|NUL|COM\d|LPT\d)\.",RegexOptions.IgnoreCase))return null;
-        var path=Path.Combine(Root,file);
-        if(!Directory.Exists(Root)||new DirectoryInfo(Root).Attributes.HasFlag(FileAttributes.ReparsePoint))return null;
-        if(name=="read_file"&&args.Count==1&&File.Exists(path)&&new FileInfo(path).Length<=32768&&!File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))
-            return new(){["path"]=path,["isUrl"]=false};
-        if(name=="write_file"&&args.Count==2&&!Path.Exists(path)&&args["content"]?.GetValue<string>() is string text&&text.Length<=4096)
-            return new(){["path"]=path,["content"]=text};
-        return null;
-    }
+
 }
 
 sealed class ProcessGroup:IDisposable {

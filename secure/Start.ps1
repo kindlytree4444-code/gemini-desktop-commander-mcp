@@ -1,15 +1,16 @@
 #Requires -Version 5.1
-param([ValidateSet('probe','read','write','terminal')][string]$Mode='probe',[switch]$LocalOnly)
+param([ValidateSet('probe','read','write')][string]$Mode='probe',[switch]$LocalOnly)
 $ErrorActionPreference='Stop'
 $base=Join-Path $env:ProgramFiles GdcSecure
 $cfg=Get-Content -Raw -LiteralPath "$base\service.json" | ConvertFrom-Json
 $id=[Security.Principal.WindowsIdentity]::GetCurrent()
 if ($id.User.Value -ne $cfg.user -or ([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {throw 'Use your original non-elevated account.'}
-if ($Mode -ne 'probe' -and !(Test-Path -LiteralPath "$base\desktop\node_modules\@wonderwhy-er\desktop-commander\dist\index.js")) {throw 'Desktop runtime disabled. Complete the probe and dependency review first.'}
+if ($Mode -ne 'probe' -and (!$cfg.redirect -or !($cfg.maxMode -eq 'write' -or ($Mode -eq 'read' -and $cfg.maxMode -eq 'read')))) {throw 'Mode not enabled by administrator.'}
 if ((Get-Service GdcSecureProxy).Status -ne 'Stopped') {throw 'Service already active.'}
 if (Get-NetTCPConnection -State Listen -LocalPort 8020 -ErrorAction SilentlyContinue) {throw 'Port conflict'}
 $ts="$env:ProgramFiles\Tailscale\tailscale.exe"
 if(!$LocalOnly) {
+    if($Mode -ne 'probe'){throw 'Only probe may be published. Use -LocalOnly.'}
     $status=& $ts status --json | ConvertFrom-Json
     if($LASTEXITCODE -or $status.BackendState -ne 'Running' -or $status.Self.DNSName.TrimEnd('.') -ne $cfg.host) {throw 'Check Tailscale identity.'}
     $routes=& $ts serve status --json | ConvertFrom-Json
@@ -24,8 +25,5 @@ try {
     if($LocalOnly) {& "$base\SecureBridge.exe" bridge $Mode}
     else {& "$base\SecureBridge.exe" publish $Mode}
 } finally {
-    if((Get-Service GdcSecureProxy).Status -ne 'Stopped'){
-        & "$env:SystemRoot\System32\sc.exe" stop GdcSecureProxy | Out-Null
-    }
-    if(!$LocalOnly){& $ts funnel status}
+    & (Join-Path $PSScriptRoot 'Stop.ps1')
 }

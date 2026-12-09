@@ -6,12 +6,38 @@ using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.Primitives;
 
 sealed class Auth(string origin, Func<JsonObject,CancellationToken,Task<JsonObject>> call, TimeProvider clock,Func<string>? mode=null,string? pinned=null,Action<string>? report=null) {
-    string Scope=>mode?.Invoke() switch {"terminal"=>"mcp:terminal","write"=>"mcp:write",_=>"mcp:read"};
+    string Scope=>mode?.Invoke() switch {"write"=>"mcp:write",_=>"mcp:read"};
     string Resource=>origin+"/mcp";
     static string New()=>WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
     static string Hash(string s)=>WebEncoders.Base64UrlEncode(SHA256.HashData(Encoding.UTF8.GetBytes(s)));
     long Now=>clock.GetUtcNow().ToUnixTimeSeconds();
-    readonly long opened=clock.GetUtcNow().ToUnixTimeSeconds();
+    long registerUntil;
+    string? approved;
+    int failures;
+    // Only a message from the SID-checked interactive pipe can open registration or select a ticket.
+    public string Control(string input){
+        lock(gate){
+            if(input=="R"){
+                pending.Clear();approved=null;failures=0;
+                if(bound==null)clients.Clear();
+                registerUntil=Now+120;
+                return bound==null?"登録受付を120秒間開きました。":"同じ接続先の再認可を120秒間開きました。";
+            }
+            if(input=="X"){
+                registerUntil=0;approved=null;pending.Clear();
+                return "登録受付を閉じました。";
+            }
+            if(Now<registerUntil && input.Length==8 && input.All(char.IsAsciiDigit)){
+                var hits=pending.Where(p=>p.Value.Exp>Now&&p.Value.Pin==input).Take(2).ToArray();
+                if(hits.Length==1){
+                    approved=hits[0].Key;registerUntil=0;
+                    return "照合成功。自分のブラウザで接続を完了してください。";
+                }
+            }
+            if(++failures>=3){registerUntil=0;pending.Clear();approved=null;}
+            return "照合できません。必要なら R で再開してください。";
+        }
+    }
     readonly object gate=new();
     record Client(string[] Redirects,string Digest);
     record Flow(string ClientId,string Redirect,string Challenge,string State,string Pin,long Exp);
@@ -51,11 +77,11 @@ sealed class Auth(string origin, Func<JsonObject,CancellationToken,Task<JsonObje
         var uris=r.Select(e=>e?.GetValue<string>()??"").ToArray();
         string Kind(string u)=>Uri.TryCreate(u,UriKind.Absolute,out var x)&&x.Host is "oauth-redirect.googleusercontent.com" or "gemini.google.com" or "oauth-redirect-sandbox.googleusercontent.com" or "oauth-redirect-test.googleusercontent.com" ? x.Host : "other";
         report?.Invoke("registration: "+string.Join(", ",uris.Select(Kind)));
-        if(uris.Any(u=>!RedirectOk(u,true)) || !uris.Any(u=>RedirectOk(u)) || pinned!=null&&!uris.Contains(pinned) || mode?.Invoke() is "read" or "write" or "terminal" && pinned==null)return Error("invalid_redirect_uri");
+        if(uris.Any(u=>!RedirectOk(u,true)) || !uris.Any(u=>RedirectOk(u)) || pinned!=null&&!uris.Contains(pinned) || mode?.Invoke() is "read" or "write" && pinned==null)return Error("invalid_redirect_uri");
         string method=v["token_endpoint_auth_method"]?.GetValue<string>()??"client_secret_post";
         if(method is not ("none" or "client_secret_post" or "client_secret_basic")){report?.Invoke("unsupported token auth");return Error();}
         lock(gate){
-            if(bound!=null || Now-opened>300 || clients.Count>=16)return Error("registration_closed",403);
+            if(bound!=null || Now>=registerUntil || clients.Count>=16)return Error("registration_closed",403);
             string id=New(); string? secret=method=="none"?null:New();
             clients[id]=new(uris,secret==null?"":Hash(secret));
             var result=new JsonObject { ["client_id"]=id,["redirect_uris"]=r.DeepClone(),["token_endpoint_auth_method"]=method,
@@ -70,8 +96,9 @@ sealed class Auth(string origin, Func<JsonObject,CancellationToken,Task<JsonObje
         string id=One(q["client_id"]),uri=One(q["redirect_uri"]),challenge=One(q["code_challenge"]),state=One(q["state"]);
         report?.Invoke($"authorize: resource={(q["resource"]==Resource?"matched":q.ContainsKey("resource")?"different":"absent")}, S256={q["code_challenge_method"]=="S256"}, scopeOK={!q.ContainsKey("scope")||q["scope"]==Scope}");
         if(q["response_type"]!="code"||q["resource"]!=Resource||q["code_challenge_method"]!="S256"||
-            !Regex.IsMatch(challenge,@"\A[A-Za-z0-9_-]{43}\z")||q.ContainsKey("scope")&&q["scope"]!=Scope||state.Length>4096)return Error();
+            !Regex.IsMatch(challenge,@"\A[A-Za-z0-9_-]{43}\z")||q.ContainsKey("scope")&&q["scope"]!=Scope||string.IsNullOrEmpty(state)||state.Length>4096)return Error();
         lock(gate){
+            if(Now>=registerUntil)return Error("registration_closed",403);
             if(!clients.TryGetValue(id,out var c)||!RedirectOk(uri)||!c.Redirects.Contains(uri)||pinned!=null&&uri!=pinned||bound!=null&&bound!=id)return Error("invalid_client");
             foreach(var k in pending.Where(p=>p.Value.Exp<=Now).Select(p=>p.Key).ToArray())pending.Remove(k);
             if(pending.Count>=12)return Error("busy",429);
@@ -82,18 +109,17 @@ sealed class Auth(string origin, Func<JsonObject,CancellationToken,Task<JsonObje
             <h1>PC で接続を確認（{Scope}）</h1><p>自分で開始した場合のみ続行してください。照合番号を他人と共有しないでください。</p>
             <p>接続先 {System.Net.WebUtility.HtmlEncode(uri)}</p><p>照合番号 <strong>{pin}</strong></p>
             <form method="post" action="/oauth/authorize"><input type="hidden" name="ticket" value="{ticket}">
-            <button>PC に承認要求を送る</button></form></html>
+            <p>PCのコンソールに8桁を入力しEnterを押し、「照合成功」が出てから接続してください。</p><button>接続を完了する</button></form></html>
             ""","text/html; charset=utf-8");
         }
     }
     async Task<IResult> Finish(HttpRequest req){
         if(!req.HasFormContentType)return Error();
         string ticket=One((await req.ReadFormAsync())["ticket"]);
-        Flow? f;
-        lock(gate) if(!pending.Remove(ticket,out f)||f.Exp<=Now)return Error("access_denied",403);
-        var reply=await call(new JsonObject{["op"]="pair",["redirect"]=f.Redirect,["client"]=f.ClientId},req.HttpContext.RequestAborted);
         lock(gate){
-            if(req.HttpContext.RequestAborted.IsCancellationRequested||f.Exp<=Now||bound!=null&&bound!=f.ClientId||reply["pin"]?.GetValue<string>()!=f.Pin)return Error("access_denied",403);
+            if(req.HttpContext.RequestAborted.IsCancellationRequested||approved!=ticket||
+                !pending.Remove(ticket,out var f)||f.Exp<=Now||bound!=null&&bound!=f.ClientId)return Error("access_denied",403);
+            approved=null;
             bound=f.ClientId; pending.Clear(); grant=f; codeExp=Now+90;
             string value=New(); code=Hash(value);
             var url=QueryHelpers.AddQueryString(f.Redirect,"code",value);
@@ -125,7 +151,7 @@ sealed class Auth(string origin, Func<JsonObject,CancellationToken,Task<JsonObje
                 string old=Hash(One(f["refresh_token"]));
                 if(spent.Contains(old)){access=refresh=code=null;grant=null;return Error("invalid_grant");}
                 if(Now>=refreshExp||old!=refresh||rotations>=120)return Error("invalid_grant");
-                spent.Add(old);rotations++;
+                spent.Add(old);rotations++;report?.Invoke($"refresh accepted #{rotations}");
             } else return Error("unsupported_grant_type");
             string at=New(),rt=New();
             access=Hash(at);refresh=Hash(rt);accessExp=Now+900;
@@ -142,7 +168,11 @@ sealed class Auth(string origin, Func<JsonObject,CancellationToken,Task<JsonObje
         var m=await ctx.Request.ReadFromJsonAsync<JsonObject>();
         if(m==null||m["jsonrpc"]?.ToString()!="2.0")return Error();
         if(m["id"]==null)return Results.StatusCode(202);
-        var result=await call(new JsonObject {["op"]="rpc",["request"]=m},ctx.RequestAborted);
+        var result=await Desktop.Rpc(mode?.Invoke()??"probe",m,ctx.RequestAborted,async(q,ct)=>{
+            var answer=await call(q,ct);
+            lock(gate)if(Hash(h[7..])!=access||Now>=accessExp)return new JsonObject();
+            return answer;
+        });
         return Results.Json(result);
     }
 }
