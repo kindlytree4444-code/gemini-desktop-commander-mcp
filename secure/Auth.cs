@@ -109,7 +109,7 @@ sealed class Auth(string origin, Func<JsonObject,CancellationToken,Task<JsonObje
             <h1>PC で接続を確認（{Scope}）</h1><p>自分で開始した場合のみ続行してください。照合番号を他人と共有しないでください。</p>
             <p>接続先 {System.Net.WebUtility.HtmlEncode(uri)}</p><p>照合番号 <strong>{pin}</strong></p>
             <form method="post" action="/oauth/authorize"><input type="hidden" name="ticket" value="{ticket}">
-            <p>PCのコンソールに8桁を入力しEnterを押し、「照合成功」が出てから接続してください。</p><button>接続を完了する</button></form></html>
+            <p>PC の「Gemini 接続」の窓で、この8桁を「自分のブラウザの8桁」欄に貼り付けて「照合」を押し、「照合成功」が出てから接続してください。</p><button>接続を完了する</button></form></html>
             ""","text/html; charset=utf-8");
         }
     }
