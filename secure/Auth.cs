@@ -1,0 +1,148 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using Microsoft.AspNetCore.WebUtilities;
+using Microsoft.Extensions.Primitives;
+
+sealed class Auth(string origin, Func<JsonObject,CancellationToken,Task<JsonObject>> call, TimeProvider clock,Func<string>? mode=null,string? pinned=null,Action<string>? report=null) {
+    string Scope=>mode?.Invoke() switch {"terminal"=>"mcp:terminal","write"=>"mcp:write",_=>"mcp:read"};
+    string Resource=>origin+"/mcp";
+    static string New()=>WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
+    static string Hash(string s)=>WebEncoders.Base64UrlEncode(SHA256.HashData(Encoding.UTF8.GetBytes(s)));
+    long Now=>clock.GetUtcNow().ToUnixTimeSeconds();
+    readonly long opened=clock.GetUtcNow().ToUnixTimeSeconds();
+    readonly object gate=new();
+    record Client(string[] Redirects,string Digest);
+    record Flow(string ClientId,string Redirect,string Challenge,string State,string Pin,long Exp);
+    readonly Dictionary<string,Client> clients=[];
+    readonly Dictionary<string,Flow> pending=[];
+    readonly HashSet<string> spent=[];
+    string? bound,access,refresh,code;
+    long accessExp,codeExp,refreshExp;
+    Flow? grant;
+    int rotations;
+    static IResult Error(string error="invalid_request",int status=400)=>Results.Json(new{error},statusCode:status);
+    static string One(StringValues v)=>v.Count==1?v[0]??"":"";
+    internal static bool RedirectOk(string u,bool registration=false)=>u.Length<=2048 && !u.Any(c=>c<33||c>126||c is '\\' or '#')
+        && Uri.TryCreate(u,UriKind.Absolute,out var x) && x.Scheme=="https" && x.UserInfo=="" && x.IsDefaultPort
+        && (x.Host is "oauth-redirect.googleusercontent.com" or "gemini.google.com" || registration && x.Host is ("oauth-redirect-sandbox.googleusercontent.com" or "oauth-redirect-test.googleusercontent.com"))
+        && !QueryHelpers.ParseQuery(x.Query).Keys.Any(k=>k is "code" or "state" or "error");
+    public void Map(WebApplication a){
+        object Meta()=>new {resource=Resource,authorization_servers=new[]{origin},scopes_supported=new[]{Scope},bearer_methods_supported=new[]{"header"}};
+        foreach(var p in new[]{"/.well-known/oauth-protected-resource","/.well-known/oauth-protected-resource/mcp"}) a.MapGet(p,Meta);
+        a.MapGet("/.well-known/oauth-authorization-server",()=>new {
+            issuer=origin,authorization_endpoint=origin+"/oauth/authorize",registration_endpoint=origin+"/oauth/register",
+            token_endpoint=origin+"/oauth/token",response_types_supported=new[]{"code"},grant_types_supported=new[]{"authorization_code","refresh_token"},
+            code_challenge_methods_supported=new[]{"S256"},token_endpoint_auth_methods_supported=new[]{"client_secret_post","client_secret_basic","none"},scopes_supported=new[]{Scope}
+        });
+        a.MapPost("/oauth/register",Register);
+        a.MapGet("/oauth/authorize",Begin);
+        a.MapPost("/oauth/authorize",Finish);
+        a.MapPost("/oauth/token",Token);
+        a.MapMethods("/mcp",["POST","GET","DELETE"],(Delegate)Mcp);
+    }
+    async Task<IResult> Register(HttpRequest req){
+        report?.Invoke($"registration JSON content type: {req.HasJsonContentType()}");
+        var v=(await JsonNode.ParseAsync(req.Body,cancellationToken:req.HttpContext.RequestAborted))?.AsObject();
+        if(v?["redirect_uris"] is not JsonArray r){report?.Invoke("missing redirect array");return Error("invalid_redirect_uri");}
+        report?.Invoke($"redirect count: {r.Count}");
+        if(r.Count is <1 or >6)return Error("invalid_redirect_uri");
+        var uris=r.Select(e=>e?.GetValue<string>()??"").ToArray();
+        string Kind(string u)=>Uri.TryCreate(u,UriKind.Absolute,out var x)&&x.Host is "oauth-redirect.googleusercontent.com" or "gemini.google.com" or "oauth-redirect-sandbox.googleusercontent.com" or "oauth-redirect-test.googleusercontent.com" ? x.Host : "other";
+        report?.Invoke("registration: "+string.Join(", ",uris.Select(Kind)));
+        if(uris.Any(u=>!RedirectOk(u,true)) || !uris.Any(u=>RedirectOk(u)) || pinned!=null&&!uris.Contains(pinned) || mode?.Invoke() is "read" or "write" or "terminal" && pinned==null)return Error("invalid_redirect_uri");
+        string method=v["token_endpoint_auth_method"]?.GetValue<string>()??"client_secret_post";
+        if(method is not ("none" or "client_secret_post" or "client_secret_basic")){report?.Invoke("unsupported token auth");return Error();}
+        lock(gate){
+            if(bound!=null || Now-opened>300 || clients.Count>=16)return Error("registration_closed",403);
+            string id=New(); string? secret=method=="none"?null:New();
+            clients[id]=new(uris,secret==null?"":Hash(secret));
+            var result=new JsonObject { ["client_id"]=id,["redirect_uris"]=r.DeepClone(),["token_endpoint_auth_method"]=method,
+                ["grant_types"]=new JsonArray("authorization_code","refresh_token"),["response_types"]=new JsonArray("code"),["scope"]=Scope };
+            if(secret!=null)result["client_secret"]=secret;
+            return Results.Json(result,statusCode:201);
+        }
+    }
+    IResult Begin(HttpRequest req){
+        var q=req.Query;
+        if(q.Any(k=>k.Value.Count!=1))return Error();
+        string id=One(q["client_id"]),uri=One(q["redirect_uri"]),challenge=One(q["code_challenge"]),state=One(q["state"]);
+        report?.Invoke($"authorize: resource={(q["resource"]==Resource?"matched":q.ContainsKey("resource")?"different":"absent")}, S256={q["code_challenge_method"]=="S256"}, scopeOK={!q.ContainsKey("scope")||q["scope"]==Scope}");
+        if(q["response_type"]!="code"||q["resource"]!=Resource||q["code_challenge_method"]!="S256"||
+            !Regex.IsMatch(challenge,@"\A[A-Za-z0-9_-]{43}\z")||q.ContainsKey("scope")&&q["scope"]!=Scope||state.Length>4096)return Error();
+        lock(gate){
+            if(!clients.TryGetValue(id,out var c)||!RedirectOk(uri)||!c.Redirects.Contains(uri)||pinned!=null&&uri!=pinned||bound!=null&&bound!=id)return Error("invalid_client");
+            foreach(var k in pending.Where(p=>p.Value.Exp<=Now).Select(p=>p.Key).ToArray())pending.Remove(k);
+            if(pending.Count>=12)return Error("busy",429);
+            string ticket=New(),pin=RandomNumberGenerator.GetInt32(10000000,100000000).ToString();
+            pending[ticket]=new(id,uri,challenge,state,pin,Now+100);
+            return Results.Content($"""
+            <!doctype html><html lang="ja"><meta charset="utf-8"><title>Gemini 接続確認</title>
+            <h1>PC で接続を確認（{Scope}）</h1><p>自分で開始した場合のみ続行してください。照合番号を他人と共有しないでください。</p>
+            <p>接続先 {System.Net.WebUtility.HtmlEncode(uri)}</p><p>照合番号 <strong>{pin}</strong></p>
+            <form method="post" action="/oauth/authorize"><input type="hidden" name="ticket" value="{ticket}">
+            <button>PC に承認要求を送る</button></form></html>
+            ""","text/html; charset=utf-8");
+        }
+    }
+    async Task<IResult> Finish(HttpRequest req){
+        if(!req.HasFormContentType)return Error();
+        string ticket=One((await req.ReadFormAsync())["ticket"]);
+        Flow? f;
+        lock(gate) if(!pending.Remove(ticket,out f)||f.Exp<=Now)return Error("access_denied",403);
+        var reply=await call(new JsonObject{["op"]="pair",["redirect"]=f.Redirect,["client"]=f.ClientId},req.HttpContext.RequestAborted);
+        lock(gate){
+            if(req.HttpContext.RequestAborted.IsCancellationRequested||f.Exp<=Now||bound!=null&&bound!=f.ClientId||reply["pin"]?.GetValue<string>()!=f.Pin)return Error("access_denied",403);
+            bound=f.ClientId; pending.Clear(); grant=f; codeExp=Now+90;
+            string value=New(); code=Hash(value);
+            var url=QueryHelpers.AddQueryString(f.Redirect,"code",value);
+            if(f.State!="")url=QueryHelpers.AddQueryString(url,"state",f.State);
+            return Results.Redirect(url);
+        }
+    }
+    async Task<IResult> Token(HttpRequest req){
+        if(!req.HasFormContentType)return Error();
+        var f=await req.ReadFormAsync();
+        if(f.Any(k=>k.Value.Count!=1))return Error();
+        string id=One(f["client_id"]),secret=One(f["client_secret"]);
+        if(req.Headers.ContainsKey("Authorization")){
+            var h=One(req.Headers.Authorization);
+            if(!h.StartsWith("Basic ",StringComparison.OrdinalIgnoreCase)||secret!="")return Error();
+            var parts=Encoding.UTF8.GetString(Convert.FromBase64String(h[6..])).Split(':',2);
+            if(parts.Length!=2||id!=""&&id!=parts[0])return Error();
+            id=parts[0];secret=parts[1];
+        }
+        lock(gate){
+            if(id!=bound||!clients.TryGetValue(id,out var c)||c.Digest!=(secret==""?"":Hash(secret)))return Error("invalid_client",401);
+            if(f.ContainsKey("resource")&&f["resource"]!=Resource||f.ContainsKey("scope")&&f["scope"]!=Scope)return Error("invalid_target");
+            if(f["grant_type"]=="authorization_code"){
+                var verifier=One(f["code_verifier"]);
+                if(grant==null||Now>=codeExp||code!=Hash(One(f["code"]))||f["redirect_uri"]!=grant.Redirect||
+                    !Regex.IsMatch(verifier,@"\A[A-Za-z0-9._~-]{43,128}\z")||Hash(verifier)!=grant.Challenge)return Error("invalid_grant");
+                code=null;grant=null;spent.Clear();rotations=0;refreshExp=Now+3600;
+            } else if(f["grant_type"]=="refresh_token"){
+                string old=Hash(One(f["refresh_token"]));
+                if(spent.Contains(old)){access=refresh=code=null;grant=null;return Error("invalid_grant");}
+                if(Now>=refreshExp||old!=refresh||rotations>=120)return Error("invalid_grant");
+                spent.Add(old);rotations++;
+            } else return Error("unsupported_grant_type");
+            string at=New(),rt=New();
+            access=Hash(at);refresh=Hash(rt);accessExp=Now+900;
+            return Results.Json(new {access_token=at,refresh_token=rt,token_type="Bearer",expires_in=900,scope=Scope});
+        }
+    }
+    async Task<IResult> Mcp(HttpContext ctx){
+        string h=One(ctx.Request.Headers.Authorization);
+        lock(gate)if(!h.StartsWith("Bearer ",StringComparison.OrdinalIgnoreCase)||Hash(h[7..])!=access||Now>=accessExp){
+            ctx.Response.Headers.WWWAuthenticate=$"Bearer resource_metadata=\"{origin}/.well-known/oauth-protected-resource\"";
+            return Error("invalid_token",401);
+        }
+        if(!HttpMethods.IsPost(ctx.Request.Method))return Results.StatusCode(405);
+        var m=await ctx.Request.ReadFromJsonAsync<JsonObject>();
+        if(m==null||m["jsonrpc"]?.ToString()!="2.0")return Error();
+        if(m["id"]==null)return Results.StatusCode(202);
+        var result=await call(new JsonObject {["op"]="rpc",["request"]=m},ctx.RequestAborted);
+        return Results.Json(result);
+    }
+}

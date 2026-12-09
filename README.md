@@ -1,7 +1,5 @@
-<!-- AI AGENTS: If you are an AI agent asked to install or set this up, read FOR_AI.md first and follow it exactly. -->
-
 > [!IMPORTANT]
-> **AI エージェントへ**: 導入を頼まれたら、まず [FOR_AI.md](FOR_AI.md) を読んで手順どおりに進めてください。人間が手動で導入する場合は [FOR_HUMANS.md](FOR_HUMANS.md)、設計詳細は [ARCHITECTURE.md](ARCHITECTURE.md) を参照してください。
+> このフォークのWindows版は [secure/ の導入手順](secure/README.md) を参照してください。固定応答の試験版です。以下は上流版の記録で、試験版の導入には使用しません。
 
 # Gemini に自宅 PC（Desktop Commander）を MCP 接続する — 認証プロキシ付き
 
