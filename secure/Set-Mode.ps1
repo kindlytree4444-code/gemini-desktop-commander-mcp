@@ -30,8 +30,30 @@ if($Mode -ne 'probe' -or (Test-Path -LiteralPath $work)){
     if($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin @('S-1-5-32-544','S-1-5-18',[Security.Principal.WindowsIdentity]::GetCurrent().User.Value)){throw 'Unexpected directory owner'}
     # AddFile is directory-only. Inheriting that bit would grant WriteData on files.
     $add=if($Mode -eq 'write'){"(A;;0x2;;;$sid)"}else{''}
-    $acl.SetSecurityDescriptorSddlForm("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;$sid)(A;OICI;FRFX;;;$user)$add")
+    $acl.SetSecurityDescriptorSddlForm("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;$sid)(A;OICI;FRFX;;;$user)$add(A;OICIIO;FR;;;OW)")
     Set-Acl -LiteralPath $work -AclObject $acl
+
+    $adminSid=[Security.Principal.SecurityIdentifier]'S-1-5-32-544'
+    $processed=0
+    $skipped=0
+    foreach($item in (Get-ChildItem -LiteralPath $work -Force)){
+        if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){
+            Write-Warning 'Skipped a reparse point in work.'
+            $skipped++
+            continue
+        }
+        if($item.PSIsContainer){throw 'Unexpected subdirectory in work'}
+
+        $fileAcl=Get-Acl -LiteralPath $item.FullName
+        $fileAcl.SetOwner($adminSid)
+        $fileAcl.SetAccessRuleProtection($false,$false)
+        foreach($rule in $fileAcl.GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier])){
+            $fileAcl.RemoveAccessRuleSpecific($rule)
+        }
+        Set-Acl -LiteralPath $item.FullName -AclObject $fileAcl
+        $processed++
+    }
+    Write-Host "Processed files: $processed. Skipped items: $skipped."
 }
 $temp=Join-Path $base ([IO.Path]::GetRandomFileName())
 [IO.File]::WriteAllText($temp,($next|ConvertTo-Json -Compress),[Text.Encoding]::ASCII)
