@@ -41,7 +41,7 @@ sealed class BridgeWindow : Form {
     readonly Label urlLabel = Caption("接続先 URL");
     readonly TextBox url = Output(), task = Output(), log = Output(true);
     readonly Button copyUrl = ButtonFor("URL をコピー"), copyTask = ButtonFor("依頼文をコピー");
-    readonly Button open = ButtonFor("登録受付を開始"), shut = ButtonFor("登録受付を閉じる"), match = ButtonFor("照合");
+    readonly Button open = ButtonFor("登録受付を開始"), shut = ButtonFor("登録受付を閉じる"), unlink = ButtonFor("連携を解除"), match = ButtonFor("照合");
     readonly TextBox pin = new() { Multiline = true, MaxLength = 0, Width = 130, Height = 28, AccessibleName = "ブラウザの8桁" };
     readonly Label registrationStatus = Caption("");
     readonly Panel scroll = new() { Dock = DockStyle.Fill, AutoScroll = true, Padding = new Padding(12) };
@@ -94,7 +94,7 @@ sealed class BridgeWindow : Form {
         page.Controls.Add(Caption("Gemini の Task に貼る依頼文"));
         page.Controls.Add(task);
         page.Controls.Add(Row(copyTask));
-        page.Controls.Add(Row(open, shut, registrationStatus));
+        page.Controls.Add(Row(open, shut, unlink, registrationStatus));
         page.Controls.Add(Row(Caption("自分のブラウザの8桁"), pin, match));
         page.Controls.Add(approvalPanel);
         approvalPanel.Controls.Add(challenge);
@@ -118,6 +118,10 @@ sealed class BridgeWindow : Form {
         stop.Click += async (_, _) => await Stop();
         open.Click += (_, _) => Queue("R");
         shut.Click += (_, _) => Queue("X");
+        unlink.Click += (_, _) => {
+            if (MessageBox.Show(this, "保存済みの連携を解除します。Gemini 側でも再登録が必要になります。続けますか？", Title,
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes) Queue("U");
+        };
         match.Click += (_, _) => {
             if (RegistrationState.Normalize(pin.Text) is string digits) Queue(digits);
             else { MessageBox.Show(this, "自分のブラウザに表示された半角数字8桁を貼り付けてください。", Title); }
@@ -153,6 +157,7 @@ sealed class BridgeWindow : Form {
         bool controls = live && answer == null && !registration.Waiting;
         open.Enabled = controls && registration.CanOpen(now);
         shut.Enabled = controls && (registration.IsOpen(now) || registration.IsMatched(now));
+        unlink.Enabled = controls;
         pin.Enabled = match.Enabled = controls && registration.IsOpen(now);
         registrationStatus.Text = !connected ? "" : registration.Waiting ? "送信待ち" :
             registration.IsOpen(now) ? "受付中" : registration.IsMatched(now) ? "照合成功・ブラウザで接続を完了してください。" : "受付は閉じています。";

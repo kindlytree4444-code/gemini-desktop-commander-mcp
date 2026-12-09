@@ -1,6 +1,6 @@
 using System.Security.Cryptography;
 
-enum ControlReply { Opened, Reopened, Closed, Matched, Failed }
+enum ControlReply { Opened, Reopened, Closed, Matched, Failed, Unlinked, UnlinkFileFailed }
 
 sealed class RegistrationState {
     long openUntil, matchedUntil;
@@ -17,6 +17,8 @@ sealed class RegistrationState {
         "登録受付を120秒間開きました。" => ControlReply.Opened,
         "同じ接続先の再認可を120秒間開きました。" => ControlReply.Reopened,
         "登録受付を閉じました。" => ControlReply.Closed,
+        "保存済みの連携を解除しました。" => ControlReply.Unlinked,
+        "連携を解除しましたが、保存ファイルを削除できません。保守担当に知らせてください。" => ControlReply.UnlinkFileFailed,
         "照合成功。自分のブラウザで接続を完了してください。" => ControlReply.Matched,
         "照合できません。必要なら R で再開してください。" => ControlReply.Failed,
         _ => throw new InvalidDataException("登録受付の返答を確認できません。")
@@ -30,7 +32,7 @@ sealed class RegistrationState {
         if (Waiting) return false;
         bool allowed = control switch {
             "R" => CanOpen(now),
-            "X" => true,
+            "X" or "U" => true,
             _ => IsOpen(now) && Normalize(control) == control
         };
         if (!allowed) return false;
@@ -63,6 +65,11 @@ sealed class RegistrationState {
                 break;
             case ControlReply.Closed:
                 openUntil = matchedUntil = 0;
+                break;
+            case ControlReply.Unlinked:
+            case ControlReply.UnlinkFileFailed:
+                openUntil = matchedUntil = 0;
+                failures = 0;
                 break;
             case ControlReply.Failed:
                 if (++failures >= 3) openUntil = matchedUntil = 0;

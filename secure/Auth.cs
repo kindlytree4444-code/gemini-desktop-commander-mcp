@@ -1,11 +1,25 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.Primitives;
 
-sealed class Auth(string origin, Func<JsonObject,CancellationToken,Task<JsonObject>> call, TimeProvider clock,Func<string>? mode=null,string? pinned=null,Action<string>? report=null) {
+sealed class Auth {
+    const int RefreshLifetime=2_592_000, MaxRotations=2000;
+    readonly string origin;
+    readonly Func<JsonObject,CancellationToken,Task<JsonObject>> call;
+    readonly TimeProvider clock;
+    readonly Func<string>? mode;
+    readonly string? pinned,statePath;
+    readonly Action<string>? report;
+
+    public Auth(string origin,Func<JsonObject,CancellationToken,Task<JsonObject>> call,TimeProvider clock,Func<string>? mode=null,string? pinned=null,Action<string>? report=null,string? statePath=null){
+        this.origin=origin;this.call=call;this.clock=clock;this.mode=mode;
+        this.pinned=pinned;this.report=report;this.statePath=statePath;
+        if(statePath!=null)Load(statePath);
+    }
     string Scope=>mode?.Invoke() switch {"write"=>"mcp:write",_=>"mcp:read"};
     string Resource=>origin+"/mcp";
     static string New()=>WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
@@ -27,6 +41,10 @@ sealed class Auth(string origin, Func<JsonObject,CancellationToken,Task<JsonObje
                 registerUntil=0;approved=null;pending.Clear();
                 return "登録受付を閉じました。";
             }
+            if(input=="U"){
+                ForgetClient();
+                return statePath==null||TryDelete(statePath) ? "保存済みの連携を解除しました。" : "連携を解除しましたが、保存ファイルを削除できません。保守担当に知らせてください。";
+            }
             if(Now<registerUntil && input.Length==8 && input.All(char.IsAsciiDigit)){
                 var hits=pending.Where(p=>p.Value.Exp>Now&&p.Value.Pin==input).Take(2).ToArray();
                 if(hits.Length==1){
@@ -41,13 +59,93 @@ sealed class Auth(string origin, Func<JsonObject,CancellationToken,Task<JsonObje
     readonly object gate=new();
     record Client(string[] Redirects,string Digest);
     record Flow(string ClientId,string Redirect,string Challenge,string State,string Pin,long Exp);
+    record SavedGrant(int V,string Origin,string? Pinned,string ClientId,string ClientDigest,string[] Redirects,
+        string Scope,string? Refresh,long RefreshExp,int Rotations,string[] Spent);
+    static readonly JsonSerializerOptions StateJson=new(){
+        PropertyNamingPolicy=JsonNamingPolicy.CamelCase,RespectRequiredConstructorParameters=true,RespectNullableAnnotations=true
+    };
     readonly Dictionary<string,Client> clients=[];
     readonly Dictionary<string,Flow> pending=[];
-    readonly HashSet<string> spent=[];
-    string? bound,access,refresh,code;
-    long accessExp,codeExp,refreshExp;
+    SavedGrant? saved;
+    bool revocationPending;
+    string? bound,access,code;
+    long accessExp,codeExp;
     Flow? grant;
-    int rotations;
+
+    void ForgetClient(){
+        bound=access=code=approved=null;grant=null;saved=null;
+        clients.Clear();pending.Clear();registerUntil=0;failures=0;revocationPending=false;
+    }
+    // New() and Hash() encode 32 bytes without padding; the last character has two zero pad bits.
+    static bool TokenFormat(string? s)=>s is {Length:43} && Regex.IsMatch(s,@"\A[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]\z");
+    string? InvalidState(SavedGrant s){
+        if(s.V!=1)return "保存形式のバージョンが違います。";
+        if(s.Origin!=origin||s.Pinned!=pinned)return "接続先の設定が一致しません。";
+        if(!TokenFormat(s.ClientId)||s.ClientDigest!=""&&!TokenFormat(s.ClientDigest))return "クライアントの検証値が不正です。";
+        if(s.Redirects.Length is <1 or >6 || s.Redirects.Any(u=>u==null||!RedirectOk(u,true)) || !s.Redirects.Any(u=>RedirectOk(u)) ||
+            pinned!=null&&!s.Redirects.Contains(pinned))return "登録先が不正です。";
+        // An expired grant still identifies the client that may reauthorize.
+        if(s.Scope is not ("mcp:read" or "mcp:write") || s.RefreshExp<=0 || s.RefreshExp>Now+RefreshLifetime ||
+            s.Rotations is <0 or >MaxRotations || s.Spent.Length!=s.Rotations ||
+            s.Refresh!=null&&!TokenFormat(s.Refresh) ||
+            s.Spent.Any(h=>!TokenFormat(h)||h==s.Refresh) || s.Spent.Distinct().Count()!=s.Rotations)return "更新情報が不正です。";
+        return null;
+    }
+    void Load(string path){
+        string? reason;
+        try{
+            SavedGrant? s;
+            using(var stream=File.OpenRead(path))s=JsonSerializer.Deserialize<SavedGrant>(stream,StateJson);
+            reason=s==null ? "保存形式が不正です。" : InvalidState(s);
+            if(s!=null&&reason==null){
+                bound=s.ClientId;clients[bound]=new(s.Redirects,s.ClientDigest);saved=s;
+                report?.Invoke(FormattableString.Invariant($"保存済みの連携を読み込みました(期限 {DateTimeOffset.FromUnixTimeSeconds(s.RefreshExp):yyyy-MM-dd})。"));
+                return;
+            }
+        }catch(FileNotFoundException){return;}
+        catch(DirectoryNotFoundException){return;}
+        catch(JsonException){reason="保存形式が不正です。";}
+        catch(Exception e) when(StorageError(e)){
+            report?.Invoke("保存済みの連携を読み込めません。保存ファイルを読み取れません。");
+            return;
+        }
+        bool deleted=TryDelete(path);
+        report?.Invoke("保存済みの連携を読み込めません。"+reason+(deleted?"":"保存ファイルを削除できません。"));
+    }
+    static bool StorageError(Exception e)=>e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException;
+    static bool TryDelete(string path){
+        try{File.Delete(path);return true;}
+        catch(DirectoryNotFoundException){return true;}
+        catch(Exception e) when(StorageError(e)){return false;}
+    }
+    bool TrySave(SavedGrant next){
+        if(statePath==null)return true;
+        string tmp=statePath+"."+Path.GetRandomFileName()+".tmp";
+        bool created=false;
+        try{
+            using(var stream=new FileStream(tmp,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
+                created=true;
+                JsonSerializer.Serialize(stream,next,StateJson);
+                stream.Flush(true);
+            }
+            File.Move(tmp,statePath,overwrite:true);
+            created=false;
+            return true;
+        }catch(Exception e) when(StorageError(e)||e is JsonException){
+            return false;
+        }finally{
+            if(created)TryDelete(tmp);
+        }
+    }
+    IResult PersistReplayRevocation(SavedGrant revoked){
+        bool written=TrySave(revoked);
+        if(!written&&statePath!=null&&TryDelete(statePath)){
+            ForgetClient();
+            return Error("invalid_grant");
+        }
+        saved=revoked;revocationPending=!written;
+        return written ? Error("invalid_grant") : Results.StatusCode(503);
+    }
     static IResult Error(string error="invalid_request",int status=400)=>Results.Json(new{error},statusCode:status);
     static string One(StringValues v)=>v.Count==1?v[0]??"":"";
     internal static bool RedirectOk(string u,bool registration=false)=>u.Length<=2048 && !u.Any(c=>c<33||c>126||c is '\\' or '#')
@@ -141,21 +239,41 @@ sealed class Auth(string origin, Func<JsonObject,CancellationToken,Task<JsonObje
         }
         lock(gate){
             if(id!=bound||!clients.TryGetValue(id,out var c)||c.Digest!=(secret==""?"":Hash(secret)))return Error("invalid_client",401);
-            if(f.ContainsKey("resource")&&f["resource"]!=Resource||f.ContainsKey("scope")&&f["scope"]!=Scope)return Error("invalid_target");
+            if(f.ContainsKey("resource")&&f["resource"]!=Resource)return Error("invalid_target");
+            string scope=Scope,rt=New();
+            SavedGrant next;
             if(f["grant_type"]=="authorization_code"){
+                if(f.ContainsKey("scope")&&f["scope"]!=scope)return Error("invalid_target");
                 var verifier=One(f["code_verifier"]);
                 if(grant==null||Now>=codeExp||code!=Hash(One(f["code"]))||f["redirect_uri"]!=grant.Redirect||
                     !Regex.IsMatch(verifier,@"\A[A-Za-z0-9._~-]{43,128}\z")||Hash(verifier)!=grant.Challenge)return Error("invalid_grant");
-                code=null;grant=null;spent.Clear();rotations=0;refreshExp=Now+3600;
+                next=new(1,origin,pinned,id,c.Digest,c.Redirects,scope,Hash(rt),Now+RefreshLifetime,0,[]);
             } else if(f["grant_type"]=="refresh_token"){
+                if(saved==null)return Error("invalid_grant");
+                if(revocationPending)return PersistReplayRevocation(saved);
                 string old=Hash(One(f["refresh_token"]));
-                if(spent.Contains(old)){access=refresh=code=null;grant=null;return Error("invalid_grant");}
-                if(Now>=refreshExp||old!=refresh||rotations>=120)return Error("invalid_grant");
-                spent.Add(old);rotations++;report?.Invoke($"refresh accepted #{rotations}");
+                if(saved.Spent.Contains(old)){
+                    var result=PersistReplayRevocation(saved with {Refresh=null,Rotations=0,Spent=[]});
+                    access=code=null;grant=null;
+                    return result;
+                }
+                if(old!=saved.Refresh)return Error("invalid_grant");
+                if(Now>=saved.RefreshExp){
+                    var expired=saved with {Refresh=null};
+                    if(!TrySave(expired))return Results.StatusCode(503);
+                    saved=expired;
+                    return Error("invalid_grant");
+                }
+                if(saved.Rotations>=MaxRotations||scope=="mcp:write"&&saved.Scope!="mcp:write")return Error("invalid_grant");
+                if(f.ContainsKey("scope")&&f["scope"]!=scope&&f["scope"]!=saved.Scope)return Error("invalid_target");
+                next=saved with {Refresh=Hash(rt),Rotations=saved.Rotations+1,Spent=[..saved.Spent,old]};
             } else return Error("unsupported_grant_type");
-            string at=New(),rt=New();
-            access=Hash(at);refresh=Hash(rt);accessExp=Now+900;
-            return Results.Json(new {access_token=at,refresh_token=rt,token_type="Bearer",expires_in=900,scope=Scope});
+            string at=New(),accessHash=Hash(at);
+            if(!TrySave(next))return Results.StatusCode(503);
+            saved=next;access=accessHash;accessExp=Now+900;revocationPending=false;
+            if(next.Rotations==0){code=null;grant=null;}
+            else report?.Invoke($"refresh accepted #{next.Rotations}");
+            return Results.Json(new {access_token=at,refresh_token=rt,token_type="Bearer",expires_in=900,scope});
         }
     }
     async Task<IResult> Mcp(HttpContext ctx){

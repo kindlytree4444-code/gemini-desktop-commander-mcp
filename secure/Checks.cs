@@ -1,7 +1,9 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -204,6 +206,258 @@ static class Checks {
         Check(!mismatch.IsSuccessStatusCode,"other Google project denied by pin");
         await pinned.StopAsync();
         await WindowChecks(Check, issuer, dest);
+        await PersistenceChecks(Check, issuer, dest);
+    }
+
+    static async Task PersistenceChecks(Action<bool,string> check,string issuer,string dest){
+        var dir=Directory.CreateTempSubdirectory("GdcGrant-");
+        string stateDir=Path.Combine(dir.FullName,"state"),path=Path.Combine(stateDir,"grant.json");
+        var clock=new TestClock();
+        var notes=new List<string>();
+        Auth Make(string origin,string? pin,string mode)=>new(origin,(_,_)=>throw new Exception("unexpected approval"),clock,()=>mode,pin,notes.Add,path);
+        async Task Session(string mode,Func<Auth,HttpClient,Task> run,bool pinCallback=true){
+            notes.Clear();
+            var auth=Make(issuer,pinCallback?dest:null,mode);
+            var b=WebApplication.CreateBuilder();
+            b.Logging.ClearProviders();b.WebHost.UseUrls("http://127.0.0.1:0");
+            await using var app=b.Build();
+            auth.Map(app);
+            await app.StartAsync();
+            using var http=new HttpClient(new HttpClientHandler{AllowAutoRedirect=false,UseProxy=false}){BaseAddress=new Uri(app.Urls.Single())};
+            await run(auth,http);
+            await app.StopAsync();
+        }
+        string client="",secret="",code="",pin="";
+        string verifier=WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
+        string Digest(string s)=>WebEncoders.Base64UrlEncode(SHA256.HashData(Encoding.UTF8.GetBytes(s)));
+        Task<HttpResponseMessage> Register(HttpClient http,string method="client_secret_post")=>http.PostAsJsonAsync("/oauth/register",new{redirect_uris=new[]{dest},token_endpoint_auth_method=method});
+        async Task Pair(Auth auth,HttpClient http){
+            string url=QueryHelpers.AddQueryString("/oauth/authorize",new Dictionary<string,string?>{
+                ["client_id"]=client,["response_type"]="code",["redirect_uri"]=dest,["state"]="x",["resource"]=issuer+"/mcp",
+                ["code_challenge"]=Digest(verifier),["code_challenge_method"]="S256"
+            });
+            string html=await http.GetStringAsync(url);
+            pin=Regex.Match(html,@"<strong>([0-9]{8})</strong>").Groups[1].Value;
+            string ticket=Regex.Match(html,"name=\"ticket\" value=\"([^\"]+)\"").Groups[1].Value;
+            auth.Control(pin);
+            using var finish=await http.PostAsync("/oauth/authorize",new FormUrlEncodedContent(new Dictionary<string,string>{["ticket"]=ticket}));
+            if(finish.StatusCode!=HttpStatusCode.Found)throw new Exception("authorization did not redirect");
+            code=QueryHelpers.ParseQuery(finish.Headers.Location!.Query)["code"].ToString();
+        }
+        Task<HttpResponseMessage> Token(HttpClient http,string? rt=null,string? scope=null){
+            var f=new Dictionary<string,string>{["client_id"]=client,["client_secret"]=secret};
+            if(rt==null){
+                f["grant_type"]="authorization_code";f["code"]=code;f["code_verifier"]=verifier;f["redirect_uri"]=dest;
+            }else{f["grant_type"]="refresh_token";f["refresh_token"]=rt;}
+            if(scope!=null)f["scope"]=scope;
+            return http.PostAsync("/oauth/token",new FormUrlEncodedContent(f));
+        }
+        async Task<JsonObject> Json(Task<HttpResponseMessage> request){
+            using var response=await request;
+            return (await response.EnsureSuccessStatusCode().Content.ReadFromJsonAsync<JsonObject>())!;
+        }
+        async Task<bool> ErrorIs(Task<HttpResponseMessage> request,HttpStatusCode status,string error){
+            using var response=await request;
+            return response.StatusCode==status && (await response.Content.ReadFromJsonAsync<JsonObject>())?["error"]?.ToString()==error;
+        }
+        async Task<HttpResponseMessage> Mcp(HttpClient http,string at){
+            using var r=new HttpRequestMessage(HttpMethod.Post,"/mcp");
+            r.Headers.Authorization=new AuthenticationHeaderValue("Bearer",at);
+            r.Content=JsonContent.Create(new{jsonrpc="2.0",id=1,method="tools/call",@params=new{name="connection_check"}});
+            return await http.SendAsync(r);
+        }
+        void Reject(string json,string origin,string? pinned,string label){
+            File.WriteAllText(path,json);
+            notes.Clear();
+            var auth=Make(origin,pinned,"probe");
+            check(!File.Exists(path)&&notes.Count==1&&RegistrationState.Classify(auth.Control("R"))==ControlReply.Opened,label);
+        }
+        const int lifetime=2_592_000;
+        const HttpStatusCode bad=HttpStatusCode.BadRequest;
+        long expiry=clock.GetUtcNow().ToUnixTimeSeconds()+lifetime;
+        string original="",firstAccess="",firstRefresh="",latest="";
+        try{
+            await Session("read",async(auth,http)=>{
+                auth.Control("R");
+                var reg=await Json(Register(http));
+                client=reg["client_id"]!.ToString();secret=reg["client_secret"]!.ToString();
+                await Pair(auth,http);
+                check((await Token(http)).StatusCode==HttpStatusCode.ServiceUnavailable,"unwritable state returns 503 on code exchange");
+                Directory.CreateDirectory(stateDir);
+                var t=await Json(Token(http));
+                firstAccess=t["access_token"]!.ToString();firstRefresh=t["refresh_token"]!.ToString();
+                original=File.ReadAllText(path);
+                var s=JsonNode.Parse(original)!;
+                check(s["clientId"]!.ToString()==client&&s["clientDigest"]!.ToString()==Digest(secret)&&s["refresh"]!.ToString()==Digest(firstRefresh)&&
+                    s["refreshExp"]!.GetValue<long>()==expiry&&s["scope"]!.ToString()=="mcp:read","retry of same code persists client and 30-day grant");
+                check(!new[]{secret,firstAccess,firstRefresh,code,verifier}.Any(original.Contains)&&!original.Contains("\""+pin+"\""),
+                    "grant file contains no plaintext secret, access token, refresh token, code or PIN");
+            });
+            Reject(original,issuer+"/other",dest,"different origin discards saved client");
+            Reject(original,issuer,dest+"2","different pin discards saved client");
+            Reject(original,issuer,null,"removing pin discards saved client");
+            Reject("{",issuer,dest,"malformed grant JSON is reported and deleted");
+            var altered=JsonNode.Parse(original)!;
+            altered["refreshExp"]=expiry+1;
+            Reject(altered.ToJsonString(),issuer,dest,"out-of-range grant expiry is rejected");
+            altered["refreshExp"]=expiry;altered["rotations"]=2001;
+            Reject(altered.ToJsonString(),issuer,dest,"out-of-range rotation count is rejected");
+            altered["rotations"]=0;altered["pinned"]=null;altered["redirects"]=new JsonArray(dest.Replace("redirect.google","redirect-sandbox.google"));
+            Reject(altered.ToJsonString(),issuer,null,"sandbox-only redirect list cannot restore a grant");
+
+            File.WriteAllText(path,original);
+            using(File.Open(path,FileMode.Open,FileAccess.Read,FileShare.Delete)){
+                notes.Clear();
+                check(RegistrationState.Classify(Make(issuer,dest,"read").Control("R"))==ControlReply.Opened&&notes.Count==1,"unreadable grant is reported and not restored");
+            }
+            check(File.ReadAllText(path)==original,"temporary read failure preserves grant file");
+            clock.Seconds+=86_400;
+            await Session("probe",async(_,http)=>{
+                check(notes.Single()==FormattableString.Invariant($"保存済みの連携を読み込みました(期限 {DateTimeOffset.FromUnixTimeSeconds(expiry):yyyy-MM-dd})。"),
+                    "restored grant reports its fixed expiry");
+                check((await Mcp(http,firstAccess)).StatusCode==HttpStatusCode.Unauthorized,"restart discards access token");
+                var t=await Json(Token(http,firstRefresh));
+                string at=t["access_token"]!.ToString(),rt=t["refresh_token"]!.ToString();
+                check((await Json(Mcp(http,at))).ToJsonString().Contains("GDC_PROBE_OK"),"restart restores client and refresh for MCP");
+                string before=File.ReadAllText(path);
+                check(JsonNode.Parse(before)!["spent"]![0]!.ToString()==Digest(firstRefresh)&&!before.Contains(firstRefresh)&&!before.Contains(rt),
+                    "current and spent refresh values are stored only as hashes");
+                using(File.Open(path,FileMode.Open,FileAccess.Read,FileShare.None)){
+                    check((await Token(http,rt)).StatusCode==HttpStatusCode.ServiceUnavailable,"locked state returns 503 on rotation");
+                }
+                check(before==File.ReadAllText(path)&&Directory.GetFiles(stateDir).Length==1&&(await Mcp(http,at)).IsSuccessStatusCode,
+                    "failed rotation preserves file and access and removes temporary file");
+                latest=(await Json(Token(http,rt)))["refresh_token"]!.ToString();
+                check(latest!=rt&&JsonNode.Parse(File.ReadAllText(path))!["refreshExp"]!.GetValue<long>()==expiry,
+                    "same refresh retries successfully without extending expiry");
+            });
+            await Session("write",async(auth,http)=>{
+                string before=File.ReadAllText(path);
+                check(await ErrorIs(Token(http,latest,"mcp:read"),bad,"invalid_grant")&&File.ReadAllText(path)==before&&
+                    RegistrationState.Classify(auth.Control("R"))==ControlReply.Reopened,"read grant cannot refresh into write and keeps its client and grant");
+            });
+            string beforeReplay="";
+            await Session("read",async(_,http)=>{
+                var t=await Json(Token(http,latest));
+                latest=t["refresh_token"]!.ToString();
+                beforeReplay=File.ReadAllText(path);
+                using(File.Open(path,FileMode.Open,FileAccess.Read,FileShare.None)){
+                    check((await Token(http,firstRefresh)).StatusCode==HttpStatusCode.ServiceUnavailable,"replay reports 503 if revocation cannot be saved");
+                    check((await Mcp(http,t["access_token"]!.ToString())).StatusCode==HttpStatusCode.Unauthorized&&
+                        (await Token(http,latest)).StatusCode==HttpStatusCode.ServiceUnavailable,"replay revokes in memory while storage remains unavailable");
+                }
+                check(await ErrorIs(Token(http,latest),bad,"invalid_grant")&&JsonNode.Parse(File.ReadAllText(path))!["refresh"]==null,
+                    "retry persists pending revocation when storage recovers");
+            });
+            File.WriteAllText(path,beforeReplay);
+            await Session("read",async(auth,http)=>{
+                var folder=new DirectoryInfo(stateDir);
+                using var identity=WindowsIdentity.GetCurrent();
+                var denyCreate=new FileSystemAccessRule(identity.User!,FileSystemRights.CreateFiles,AccessControlType.Deny);
+                var acl=folder.GetAccessControl(AccessControlSections.Access);
+                acl.AddAccessRule(denyCreate);
+                folder.SetAccessControl(acl);
+                try{
+                    check(await ErrorIs(Token(http,firstRefresh),bad,"invalid_grant")&&!File.Exists(path)&&
+                        RegistrationState.Classify(auth.Control("R"))==ControlReply.Opened,"failed replay save deletes old grant and forgets bound client");
+                }finally{
+                    acl.RemoveAccessRuleSpecific(denyCreate);
+                    folder.SetAccessControl(acl);
+                }
+            });
+            await Session("read",async(auth,http)=>{
+                check(await ErrorIs(Token(http,latest),HttpStatusCode.Unauthorized,"invalid_client")&&
+                    RegistrationState.Classify(auth.Control("R"))==ControlReply.Opened&&(await Register(http)).StatusCode==HttpStatusCode.Created,
+                    "immediate restart after failed replay save rejects latest refresh and allows new registration");
+            });
+            File.WriteAllText(path,beforeReplay);
+            await Session("read",async(_,http)=>{
+                check(await ErrorIs(Token(http,firstRefresh),bad,"invalid_grant")&&await ErrorIs(Token(http,latest),bad,"invalid_grant"),
+                    "persisted spent token revokes latest refresh after restart");
+                var revoked=JsonNode.Parse(File.ReadAllText(path))!;
+                check(revoked["refresh"]==null&&revoked["spent"]!.AsArray().Count==0&&revoked["clientId"]!.ToString()==client,
+                    "revocation persists only the binding and grant metadata");
+            });
+            await Session("write",async(auth,http)=>{
+                check(RegistrationState.Classify(auth.Control("R"))==ControlReply.Reopened&&
+                    await ErrorIs(Register(http),HttpStatusCode.Forbidden,"registration_closed"),"revoked binding survives restart and blocks registration");
+                await Pair(auth,http);
+                var t=await Json(Token(http));
+                latest=t["refresh_token"]!.ToString();
+                check(t["scope"]!.ToString()=="mcp:write","same bound client reauthorizes for write with its PIN");
+            });
+            clock.Seconds+=lifetime-1;
+            string spentBeforeExpiry="";
+            await Session("read",async(auth,http)=>{
+                var t=await Json(Token(http,latest,"mcp:write"));
+                latest=t["refresh_token"]!.ToString();
+                check(t["scope"]!.ToString()=="mcp:read"&&JsonNode.Parse(File.ReadAllText(path))!["scope"]!.ToString()=="mcp:write",
+                    "write grant refreshes for read and retains granted scope");
+                clock.Seconds++;
+                auth.Control("R");
+                await Pair(auth,http);
+                string before=File.ReadAllText(path);
+                check(await ErrorIs(Token(http,verifier),bad,"invalid_grant")&&File.ReadAllText(path)==before,
+                    "unknown refresh after expiry leaves saved grant unchanged");
+                using(File.Open(path,FileMode.Open,FileAccess.Read,FileShare.None)){
+                    check((await Token(http,latest)).StatusCode==HttpStatusCode.ServiceUnavailable&&(await Mcp(http,t["access_token"]!.ToString())).IsSuccessStatusCode,
+                        "failed expiry save returns 503 and preserves in-memory access");
+                }
+                var expired=JsonNode.Parse(before)!;
+                expired["refresh"]=null;
+                check(await ErrorIs(Token(http,latest),bad,"invalid_grant")&&JsonNode.DeepEquals(expired,JsonNode.Parse(File.ReadAllText(path))),
+                    "matching expired refresh clears only its saved hash");
+                check((await Json(Mcp(http,t["access_token"]!.ToString()))).ToJsonString().Contains("GDC_PROBE_OK"),
+                    "access issued just before refresh expiry still works on MCP");
+                check(RegistrationState.Classify(Make(issuer,dest,"read").Control("R"))==ControlReply.Reopened,
+                    "expired binding with rotation history survives restart");
+                var renewed=await Json(Token(http));
+                check((await Mcp(http,renewed["access_token"]!.ToString())).IsSuccessStatusCode,"PIN-approved code exchanges after refresh expiry");
+                spentBeforeExpiry=renewed["refresh_token"]!.ToString();
+                latest=(await Json(Token(http,spentBeforeExpiry)))["refresh_token"]!.ToString();
+            });
+            clock.Seconds+=lifetime;
+            await Session("write",async(auth,http)=>{
+                check(await ErrorIs(Token(http,latest),bad,"invalid_grant")&&JsonNode.Parse(File.ReadAllText(path))!["refresh"]==null,
+                    "refresh expires exactly 30 days after authorization across restart");
+                check(RegistrationState.Classify(auth.Control("R"))==ControlReply.Reopened,"expired grant keeps bound client");
+                await Pair(auth,http);
+                check(await ErrorIs(Token(http,spentBeforeExpiry),bad,"invalid_grant")&&await ErrorIs(Token(http),bad,"invalid_grant"),
+                    "spent refresh still revokes a PIN-approved code after expiry");
+                auth.Control("R");
+                await Pair(auth,http);
+                var t=await Json(Token(http));
+                string at=t["access_token"]!.ToString(),rt=t["refresh_token"]!.ToString();
+                check((await Mcp(http,at)).IsSuccessStatusCode&&RegistrationState.Classify(auth.Control("U"))==ControlReply.Unlinked&&!File.Exists(path),
+                    "unlink deletes the binding file");
+                check((await Mcp(http,at)).StatusCode==HttpStatusCode.Unauthorized&&await ErrorIs(Token(http,rt),HttpStatusCode.Unauthorized,"invalid_client"),
+                    "unlink immediately rejects the old bearer and client");
+                check(await ErrorIs(Register(http),HttpStatusCode.Forbidden,"registration_closed")&&RegistrationState.Classify(auth.Control("R"))==ControlReply.Opened&&
+                    (await Register(http)).StatusCode==HttpStatusCode.Created,"unlink closes intake and allows new registration on request");
+            });
+            await Session("probe",async(auth,http)=>{
+                auth.Control("R");
+                var reg=await Json(Register(http,"none"));
+                client=reg["client_id"]!.ToString();secret="";
+                await Pair(auth,http);
+                latest=(await Json(Token(http)))["refresh_token"]!.ToString();
+            },pinCallback:false);
+            var nearLimit=JsonNode.Parse(File.ReadAllText(path))!;
+            nearLimit["rotations"]=1999;
+            nearLimit["spent"]=System.Text.Json.JsonSerializer.SerializeToNode(Enumerable.Range(0,1999).Select(i=>Digest("spent "+i)));
+            File.WriteAllText(path,nearLimit.ToJsonString());
+            await Session("probe",async(auth,http)=>{
+                var t=await Json(Token(http,latest));
+                latest=t["refresh_token"]!.ToString();
+                check(await ErrorIs(Token(http,latest),bad,"invalid_grant")&&JsonNode.Parse(File.ReadAllText(path))!["spent"]!.AsArray().Count==2000,
+                    "unpinned public client restores and stops after its 2000th rotation");
+                using(File.Open(path,FileMode.Open,FileAccess.Read,FileShare.None)){
+                    check(RegistrationState.Classify(auth.Control("U"))==ControlReply.UnlinkFileFailed,"unlink reports a locked file");
+                }
+                check((await Mcp(http,t["access_token"]!.ToString())).StatusCode==HttpStatusCode.Unauthorized&&File.Exists(path)&&
+                    RegistrationState.Classify(auth.Control("U"))==ControlReply.Unlinked&&!File.Exists(path),"unlink revokes locally on failure and retries deletion");
+            },pinCallback:false);
+        }finally{dir.Delete(true);}
     }
 
     static async Task WindowChecks(Action<bool,string> Check, string issuer, string dest) {
@@ -268,6 +522,21 @@ static class Checks {
         Check(RegistrationState.Classify(closed) == ControlReply.Closed, "classify real close reply");
         state.Confirm(closed, 109_000);
         Check(state.CanOpen(109_000) && !state.Queue("12345678", 109_000), "close enables reopening and disables matching");
+        state.Confirm(matched, 110_000);
+        Check(state.Queue("U", 110_000) && !state.Queue("U", 110_000) && state.Take(110_000) == "U" && state.Waiting,
+            "unlink can be queued while matched and waits for one confirmation");
+        string unlinked = auth.Control("U");
+        Check(RegistrationState.Classify(unlinked) == ControlReply.Unlinked, "classify real unlink reply without a saved file");
+        state.Confirm(unlinked, 110_500);
+        Check(state.CanOpen(110_500) && state.Queue("U", 110_500), "unlink clears matched state and can be queued while closed");
+        state.Take(110_500);
+        state.Confirm(unlinked, 110_600);
+        state.Confirm(opened, 111_000);
+        string unlinkFailed = "連携を解除しましたが、保存ファイルを削除できません。保守担当に知らせてください。";
+        Check(state.Queue("U", 111_000) && state.Take(111_000) == "U" && RegistrationState.Classify(unlinkFailed) == ControlReply.UnlinkFileFailed,
+            "unlink can be queued while open and classifies deletion failure");
+        state.Confirm(unlinkFailed, 111_500);
+        Check(state.CanOpen(111_500), "unlink with deletion failure clears waiting and registration state");
         await app.StopAsync();
 
         var samples = Enumerable.Range(0, 100).Select(_ => new ApprovalChoices()).ToArray();

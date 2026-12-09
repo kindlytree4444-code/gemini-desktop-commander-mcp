@@ -28,8 +28,72 @@ if($Mode -ne 'probe'){
     if($cfg.redirect -isnot [string] -or $cfg.redirect -cnotmatch $callbackPattern){throw 'The pinned callback in the configuration is invalid. Use -ClearRedirect to discard it.'}
     $next.redirect=$cfg.redirect
 }
+$sid=([Security.Principal.NTAccount]$svc.StartName).Translate([Security.Principal.SecurityIdentifier])
+$dataDir=Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'GdcSecure'
+$stateDir=Join-Path $dataDir 'state'
+$owners=@('S-1-5-32-544','S-1-5-18',[Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+$stateSids=@('S-1-5-32-544','S-1-5-18',$sid.Value)
+function Get-StateDirectoryAcl($path){
+    $dir=Get-Item -LiteralPath $path -Force
+    if(!$dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Unexpected state directory'}
+    $acl=Get-Acl -LiteralPath $path
+    if($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $owners){throw 'Unexpected state directory owner'}
+    return $acl
+}
+function Test-StateAclPrincipals($acl){
+    $sd=[Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(),0)
+    if(!$sd.DiscretionaryAcl.Count){return $false}
+    foreach($ace in $sd.DiscretionaryAcl){
+        if($ace -isnot [Security.AccessControl.CommonAce] -or $ace.SecurityIdentifier.Value -notin $stateSids){return $false}
+    }
+    return $true
+}
+function Test-SavedLinkName($name){return $name -eq 'grant.json' -or $name -like 'grant.json.*.tmp'}
+function Remove-SavedLinkFiles {
+    if((Get-Service GdcSecureProxy).Status -ne 'Stopped'){throw 'Service started during configuration'}
+    foreach($item in (Get-ChildItem -LiteralPath $stateDir -Force)){
+        if(Test-SavedLinkName $item.Name){
+            if($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Unexpected entry in state'}
+            Remove-Item -LiteralPath $item.FullName -Force
+        }
+    }
+}
+# Inspect both original DACLs before changing inheritance on the parent.
+$stateDirs=@($dataDir,$stateDir)
+# Keep the pending flag beside the installed exe, outside the directories being repaired.
+$discardMarker=Join-Path $base 'discard-link.pending'
+$discardLink=Test-Path -LiteralPath $discardMarker
+foreach($path in $stateDirs){
+    if(!(Test-Path -LiteralPath $path)){$discardLink=$true;break}
+    $acl=Get-StateDirectoryAcl $path
+    if(!$acl.AreAccessRulesProtected -or !(Test-StateAclPrincipals $acl)){$discardLink=$true}
+}
+foreach($path in $stateDirs){
+    $createDir=!(Test-Path -LiteralPath $path)
+    if($createDir){$discardLink=$true}
+    if($discardLink -and !(Test-Path -LiteralPath $discardMarker)){
+        $mark=[IO.File]::Open($discardMarker,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+        try{$mark.Flush($true)}finally{$mark.Dispose()}
+    }
+    if($createDir){New-Item -ItemType Directory -Path $path | Out-Null}
+    $acl=Get-StateDirectoryAcl $path
+    $serviceAce=if($path -eq $stateDir){"(A;OICI;0x1301bf;;;$sid)"}else{"(A;;0x1200a9;;;$sid)"}
+    $acl.SetSecurityDescriptorSddlForm("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)$serviceAce")
+    Set-Acl -LiteralPath $path -AclObject $acl
+}
+if($discardLink){
+    Remove-SavedLinkFiles
+    Write-Warning 'Discarded saved Gemini link because the state folder was not protected.'
+}
+foreach($item in (Get-ChildItem -LiteralPath $stateDir -Force)){
+    if($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Unexpected entry in state'}
+    if($ClearRedirect -and !$discardLink -and (Test-SavedLinkName $item.Name)){continue}
+    $acl=Get-Acl -LiteralPath $item.FullName
+    if($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $stateSids){throw 'Unexpected state file security'}
+    if(!(Test-StateAclPrincipals $acl)){throw 'Unexpected state file access'}
+}
+if($discardLink){[IO.File]::Delete($discardMarker)}
 if($Mode -ne 'probe' -or (Test-Path -LiteralPath $work)){
-    $sid=([Security.Principal.NTAccount]$svc.StartName).Translate([Security.Principal.SecurityIdentifier])
     $user=[Security.Principal.SecurityIdentifier]$cfg.user
     if(!(Test-Path -LiteralPath $work)){New-Item -ItemType Directory -Path $work | Out-Null}
     $dir=Get-Item -Force -LiteralPath $work
@@ -67,6 +131,7 @@ $temp=Join-Path $base ([IO.Path]::GetRandomFileName())
 try{
     [IO.File]::WriteAllText($temp,($next|ConvertTo-Json -Compress),[Text.Encoding]::ASCII)
     if((Get-Service GdcSecureProxy).Status -ne 'Stopped'){throw 'Service started during configuration'}
+    if($ClearRedirect -and !$discardLink){Remove-SavedLinkFiles}
     # No backup copy: it would keep the pinned callback after -ClearRedirect. A plain $null becomes '' here.
     [IO.File]::Replace($temp,$file,[NullString]::Value)
 }finally{if(Test-Path -LiteralPath $temp){Remove-Item -LiteralPath $temp -Force}}

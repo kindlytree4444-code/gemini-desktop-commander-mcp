@@ -20,7 +20,8 @@ var config = JsonNode.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirecto
 var host = config["host"]!.GetValue<string>();
 if (!System.Text.RegularExpressions.Regex.IsMatch(host, @"\A[a-z0-9-]+\.[a-z0-9-]+\.ts\.net\z")) throw new InvalidDataException();
 var owner = new SecurityIdentifier(config["user"]!.GetValue<string>());
-if (!WindowsIdentity.GetCurrent().User!.Equals(Wire.ServiceSid()) || Elevated()) throw new UnauthorizedAccessException();
+var serviceSid=Wire.ServiceSid();
+if (!WindowsIdentity.GetCurrent().User!.Equals(serviceSid) || Elevated()) throw new UnauthorizedAccessException();
 var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions() { ContentRootPath = AppContext.BaseDirectory, ApplicationName = typeof(Wire).Assembly.GetName().Name });
 builder.Logging.ClearProviders();
 builder.Configuration.Sources.Clear();
@@ -37,8 +38,10 @@ builder.Services.AddWindowsService(o=>o.ServiceName=Wire.Service);
 builder.Services.AddRouting();
 WebGuard.Configure(builder.Services);
 var app=builder.Build();
-var link=new Wire(Wire.ServiceSid(),Wire.Name);
-var auth=new Auth("https://"+host,link.Call,TimeProvider.System,()=>link.Mode,config["redirect"]?.ToString(),link.Note);
+var link=new Wire(serviceSid,Wire.Name);
+var statePath=GrantPath(serviceSid);
+if(statePath==null)link.Note("保存先が使えないため、連携は停止で消えます。");
+var auth=new Auth("https://"+host,link.Call,TimeProvider.System,()=>link.Mode,config["redirect"]?.ToString(),link.Note,statePath);
 WebGuard.Use(app,host,()=>link.Live,link.Note);
 auth.Map(app);
 var stop=app.Lifetime.ApplicationStopping;
@@ -58,6 +61,32 @@ try {
 finally { link.Close(); await app.StopAsync(TimeSpan.FromSeconds(4)); }
 await app.DisposeAsync();
 static bool Elevated()=>new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
+static string? GrantPath(SecurityIdentifier serviceSid){
+    string root=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),"GdcSecure");
+    string state=Path.Combine(root,"state"),path=Path.Combine(state,"grant.json");
+    const AccessControlSections sections=AccessControlSections.Owner|AccessControlSections.Access;
+    static bool AdminOrSystem(SecurityIdentifier sid)=>sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)||sid.IsWellKnown(WellKnownSidType.LocalSystemSid);
+    bool Trusted(FileSystemSecurity acl,bool directory){
+        var sd=new RawSecurityDescriptor(acl.GetSecurityDescriptorBinaryForm(),0);
+        if(sd.Owner is not SecurityIdentifier fileOwner||!AdminOrSystem(fileOwner)&&(directory||!serviceSid.Equals(fileOwner)))return false;
+        return (!directory||acl.AreAccessRulesProtected) && sd.DiscretionaryAcl is {Count:>0} dacl &&
+            dacl.Cast<GenericAce>().All(a=>a is CommonAce ace && (AdminOrSystem(ace.SecurityIdentifier)||serviceSid.Equals(ace.SecurityIdentifier)));
+    }
+    try{
+        // Set-Mode removes this flag only after discarding grants from unprotected directories.
+        try{File.GetAttributes(Path.Combine(AppContext.BaseDirectory,"discard-link.pending"));return null;}
+        catch(FileNotFoundException){}
+        foreach(string name in new[]{root,state}){
+            var dir=new DirectoryInfo(name);
+            if(!dir.Exists||dir.Attributes.HasFlag(FileAttributes.ReparsePoint)||!Trusted(dir.GetAccessControl(sections),true))return null;
+        }
+        try{
+            if((File.GetAttributes(path)&(FileAttributes.Directory|FileAttributes.ReparsePoint))!=0||
+                !Trusted(new FileInfo(path).GetAccessControl(sections),false))return null;
+        }catch(FileNotFoundException){}
+        return path;
+    }catch(Exception e) when(e is IOException or UnauthorizedAccessException){return null;}
+}
 
 static class WebGuard {
     public static void Configure(IServiceCollection services){
